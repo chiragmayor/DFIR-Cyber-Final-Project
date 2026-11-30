@@ -4,7 +4,7 @@ from pathlib import Path
 import streamlit as st
 import plotly.graph_objects as go
 from file_analysis import analyze_file, MAX_FILE_SIZE
-from url_analysis import url_analysis
+from url_analysis import analyze_url
 from network_analysis import analyze_network, COMMON_PORTS
 from result_collector import InvestigationCase
 from report_generator import generate_report
