@@ -1,109 +1,355 @@
-elif page==pages[4]:
-    hero(
-        'ENGINE 03 / NETWORK',
-        'Network intelligence',
-        'Authorized local-network visibility: bounded TCP connection checks, port states and service hints.'
-    )
+"""
+ThreatNova Network Analysis Module
 
-    left,right=st.columns([1.2,1])
+Defensive, bounded TCP connectivity checks for explicitly authorized
+private or loopback hosts.
 
-    with left:
-        target=st.text_input(
-            'Private or loopback IP address',
-            value='127.0.0.1',
-            key='network_target',
-            help='Examples: 127.0.0.1, 192.168.1.10, 10.0.0.5'
+This module intentionally:
+- accepts only a single private/loopback IP address
+- requires explicit authorization confirmation
+- accepts at most 24 explicitly selected TCP ports
+- performs TCP connection checks only
+- does not perform vulnerability scanning
+- does not perform service exploitation
+- does not perform banner grabbing
+"""
+
+import ipaddress
+import socket
+import time
+
+
+# ---------------------------------------------------------------------------
+# Common TCP port hints
+# ---------------------------------------------------------------------------
+
+COMMON_PORTS = {
+    20: "FTP Data",
+    21: "FTP",
+    22: "SSH",
+    23: "Telnet",
+    25: "SMTP",
+    53: "DNS",
+    67: "DHCP Server",
+    68: "DHCP Client",
+    69: "TFTP",
+    80: "HTTP",
+    110: "POP3",
+    111: "RPCBind",
+    123: "NTP",
+    135: "Microsoft RPC",
+    137: "NetBIOS Name Service",
+    138: "NetBIOS Datagram",
+    139: "NetBIOS Session",
+    143: "IMAP",
+    161: "SNMP",
+    162: "SNMP Trap",
+    389: "LDAP",
+    443: "HTTPS",
+    445: "SMB",
+    465: "SMTPS",
+    514: "Syslog",
+    587: "SMTP Submission",
+    631: "IPP",
+    636: "LDAPS",
+    993: "IMAPS",
+    995: "POP3S",
+    1433: "Microsoft SQL Server",
+    1521: "Oracle Database",
+    2049: "NFS",
+    2375: "Docker",
+    2376: "Docker TLS",
+    3000: "Web/Application Service",
+    3306: "MySQL",
+    3389: "RDP",
+    5432: "PostgreSQL",
+    5900: "VNC",
+    6379: "Redis",
+    8000: "HTTP Alternate",
+    8080: "HTTP Alternate",
+    8443: "HTTPS Alternate",
+    9200: "Elasticsearch",
+    27017: "MongoDB",
+}
+
+
+# ---------------------------------------------------------------------------
+# Input validation
+# ---------------------------------------------------------------------------
+
+def _validate_target(target):
+    """
+    Validate that the supplied target is exactly one private or loopback
+    IP address.
+
+    Hostnames and public IP addresses are intentionally rejected.
+    """
+
+    target = str(target).strip()
+
+    if not target:
+        raise ValueError("Enter a private or loopback IP address.")
+
+    try:
+        ip = ipaddress.ip_address(target)
+    except ValueError as exc:
+        raise ValueError(
+            "Target must be a valid IPv4 or IPv6 address. "
+            "Hostnames are not accepted by this module."
+        ) from exc
+
+    if not (ip.is_private or ip.is_loopback):
+        raise ValueError(
+            "Only private or loopback IP addresses are permitted. "
+            "Examples: 127.0.0.1, 192.168.1.10, 10.0.0.5."
         )
 
-    with right:
-        ports=st.text_input(
-            'TCP ports (comma-separated; max 24)',
-            value='22,80,443,445,3389,8080',
-            key='network_ports'
+    return ip
+
+
+def _parse_ports(ports):
+    """
+    Parse comma-separated TCP ports.
+
+    A maximum of 24 explicitly selected ports is allowed.
+    """
+
+    if isinstance(ports, str):
+        raw_ports = ports.split(",")
+
+    elif isinstance(ports, (list, tuple, set)):
+        raw_ports = list(ports)
+
+    else:
+        raise ValueError(
+            "TCP ports must be supplied as a comma-separated list."
         )
 
-    authorized=st.checkbox(
-        'I own or have explicit authorization to assess this host',
-        key='network_authorized'
-    )
+    parsed_ports = []
 
-    if st.button('▶ Inspect TCP connectivity',type='primary'):
+    for raw_port in raw_ports:
+
+        value = str(raw_port).strip()
+
+        if not value:
+            continue
+
         try:
-            with st.spinner('Checking selected TCP ports with bounded timeouts...'):
-                st.session_state.last_network_analysis=analyze_network(
-                    target,
-                    ports,
-                    authorized=authorized
-                )
+            port = int(value)
 
-                store(
-                    'network',
-                    st.session_state.last_network_analysis
-                )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid TCP port: {value!r}. "
+                "Ports must be numbers from 1 to 65535."
+            ) from exc
 
-            st.success('TCP connectivity check completed.')
-
-        except ValueError as exc:
-            st.error(str(exc))
-
-        except OSError as exc:
-            st.error(f'Network connectivity check failed: {exc}')
-
-    if st.session_state.last_network_analysis:
-        r=st.session_state.last_network_analysis
-
-        label('Network snapshot')
-
-        a,b,c,d=st.columns(4)
-
-        a.metric('Target',r['target'])
-        b.metric('TCP open',r['open_count'])
-        c.metric('TCP closed',r['closed_count'])
-        d.metric('Inconclusive',r['inconclusive_count'])
-
-        tab1,tab2=st.tabs([
-            '◈  Port visibility',
-            '▣  Scope & evidence'
-        ])
-
-        with tab1:
-            st.dataframe(
-                r['results'],
-                hide_index=True,
-                use_container_width=True
+        if port < 1 or port > 65535:
+            raise ValueError(
+                f"TCP port {port} is outside the valid range "
+                "of 1 to 65535."
             )
 
-            if r['open_count']:
-                label('Reachable TCP services (port-based hints only)')
+        if port not in parsed_ports:
+            parsed_ports.append(port)
 
-                for item in r['results']:
-                    if item['status']=='open':
-                        st.markdown(
-                            f"**TCP {item['port']}** — "
-                            f"{html.escape(item['service_hint'])} · "
-                            f"connected in {item['elapsed_ms']} ms"
-                        )
-            else:
-                st.caption(
-                    'No successful TCP connections observed on the selected ports.'
-                )
+    if not parsed_ports:
+        raise ValueError("Enter at least one TCP port.")
 
-        with tab2:
-            st.json({
-                k:v for k,v in r.items()
-                if k!='results'
-            })
-
-            st.caption(r['note'])
-
-        st.download_button(
-            '↓ Export network JSON',
-            json.dumps(r,indent=2),
-            file_name='network_analysis.json',
-            mime='application/json'
+    if len(parsed_ports) > 24:
+        raise ValueError(
+            "A maximum of 24 explicitly selected TCP ports "
+            "may be checked at one time."
         )
 
-        st.caption(
-            'Network snapshots can be exported as JSON and are retained '
-            'in the active case Evidence Vault.'
+    return parsed_ports
+
+
+# ---------------------------------------------------------------------------
+# TCP connectivity check
+# ---------------------------------------------------------------------------
+
+def _check_tcp_port(ip, port, timeout=1.0):
+    """
+    Attempt one bounded TCP connection to the selected port.
+
+    Returns:
+        dict containing:
+        - port
+        - status
+        - service_hint
+        - elapsed_ms
+    """
+
+    family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+
+    sock = socket.socket(family, socket.SOCK_STREAM)
+
+    sock.settimeout(timeout)
+
+    started = time.perf_counter()
+
+    status = "inconclusive"
+
+    try:
+
+        if ip.version == 6:
+            address = (str(ip), port, 0, 0)
+        else:
+            address = (str(ip), port)
+
+        result = sock.connect_ex(address)
+
+        if result == 0:
+            status = "open"
+
+        else:
+            status = "closed"
+
+    except socket.timeout:
+        status = "inconclusive"
+
+    except OSError:
+        status = "inconclusive"
+
+    finally:
+
+        elapsed_ms = round(
+            (time.perf_counter() - started) * 1000,
+            2
         )
+
+        sock.close()
+
+    return {
+        "port": port,
+        "status": status,
+        "service_hint": COMMON_PORTS.get(
+            port,
+            "Unknown / unclassified"
+        ),
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Public analysis function used by app_final.py
+# ---------------------------------------------------------------------------
+
+def analyze_network(
+    target,
+    ports,
+    authorized=False,
+    timeout=1.0,
+):
+    """
+    Perform bounded TCP connectivity checks against an explicitly
+    authorized private or loopback IP address.
+
+    Parameters
+    ----------
+    target : str
+        Private or loopback IPv4/IPv6 address.
+
+    ports : str | list
+        Explicit TCP ports to inspect. Maximum 24.
+
+    authorized : bool
+        Must be True before any network activity occurs.
+
+    timeout : float
+        Per-port TCP connection timeout.
+
+    Returns
+    -------
+    dict
+        JSON-serializable network evidence structure used directly by
+        ThreatNova's Streamlit interface and Evidence Vault.
+    """
+
+    if not authorized:
+        raise ValueError(
+            "Authorization confirmation is required before performing "
+            "network connectivity checks."
+        )
+
+    ip = _validate_target(target)
+
+    selected_ports = _parse_ports(ports)
+
+    try:
+        timeout = float(timeout)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "Connection timeout must be a number."
+        ) from exc
+
+    if timeout <= 0:
+        raise ValueError(
+            "Connection timeout must be greater than zero."
+        )
+
+    # Keep connection attempts bounded.
+    timeout = min(timeout, 3.0)
+
+    results = []
+
+    for port in selected_ports:
+
+        result = _check_tcp_port(
+            ip,
+            port,
+            timeout=timeout,
+        )
+
+        results.append(result)
+
+    open_count = sum(
+        1
+        for result in results
+        if result["status"] == "open"
+    )
+
+    closed_count = sum(
+        1
+        for result in results
+        if result["status"] == "closed"
+    )
+
+    inconclusive_count = sum(
+        1
+        for result in results
+        if result["status"] == "inconclusive"
+    )
+
+    return {
+        "target": str(ip),
+        "ip_version": ip.version,
+        "ports_checked": len(selected_ports),
+        "open_count": open_count,
+        "closed_count": closed_count,
+        "inconclusive_count": inconclusive_count,
+        "results": results,
+        "note": (
+            "Bounded TCP connectivity assessment of an explicitly "
+            "authorized private or loopback host. Successful connections "
+            "indicate TCP reachability only. Service names are port-based "
+            "hints and are not verified service identities. Closed or "
+            "inconclusive results do not establish that a host or service "
+            "is secure."
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Optional direct-module test
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+
+    result = analyze_network(
+        "127.0.0.1",
+        "22,80,443,445,3389,8080",
+        authorized=True,
+    )
+
+    print(result)
