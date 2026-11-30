@@ -2,16 +2,20 @@
 ThreatNova Network Analysis Module
 
 Defensive, bounded TCP connectivity checks for explicitly authorized
-private or loopback hosts.
+IPv4 and IPv6 hosts.
 
 This module intentionally:
-- accepts only a single private/loopback IP address
+- accepts only a single IPv4 or IPv6 address
+- supports public, private, and loopback IP addresses
 - requires explicit authorization confirmation
 - accepts at most 24 explicitly selected TCP ports
 - performs TCP connection checks only
 - does not perform vulnerability scanning
 - does not perform service exploitation
 - does not perform banner grabbing
+
+IMPORTANT:
+Only assess systems you own or have explicit authorization to test.
 """
 
 import ipaddress
@@ -79,29 +83,41 @@ COMMON_PORTS = {
 
 def _validate_target(target):
     """
-    Validate that the supplied target is exactly one private or loopback
-    IP address.
+    Validate that the supplied target is exactly one IPv4 or IPv6 address.
 
-    Hostnames and public IP addresses are intentionally rejected.
+    Public, private, and loopback addresses are accepted.
+
+    Hostnames are intentionally rejected.
+    Unspecified and multicast addresses are rejected.
     """
 
     target = str(target).strip()
 
     if not target:
-        raise ValueError("Enter a private or loopback IP address.")
+        raise ValueError(
+            "Enter an IPv4 or IPv6 address."
+        )
 
     try:
         ip = ipaddress.ip_address(target)
+
     except ValueError as exc:
         raise ValueError(
             "Target must be a valid IPv4 or IPv6 address. "
             "Hostnames are not accepted by this module."
         ) from exc
 
-    if not (ip.is_private or ip.is_loopback):
+    # 0.0.0.0 and :: are not meaningful remote targets.
+    if ip.is_unspecified:
         raise ValueError(
-            "Only private or loopback IP addresses are permitted. "
-            "Examples: 127.0.0.1, 192.168.1.10, 10.0.0.5."
+            "Unspecified addresses such as 0.0.0.0 and :: "
+            "cannot be used as targets."
+        )
+
+    # Multicast isn't appropriate for these TCP connection checks.
+    if ip.is_multicast:
+        raise ValueError(
+            "Multicast addresses are not supported."
         )
 
     return ip
@@ -149,11 +165,14 @@ def _parse_ports(ports):
                 "of 1 to 65535."
             )
 
+        # Avoid checking duplicate ports.
         if port not in parsed_ports:
             parsed_ports.append(port)
 
     if not parsed_ports:
-        raise ValueError("Enter at least one TCP port.")
+        raise ValueError(
+            "Enter at least one TCP port."
+        )
 
     if len(parsed_ports) > 24:
         raise ValueError(
@@ -180,9 +199,16 @@ def _check_tcp_port(ip, port, timeout=1.0):
         - elapsed_ms
     """
 
-    family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+    family = (
+        socket.AF_INET6
+        if ip.version == 6
+        else socket.AF_INET
+    )
 
-    sock = socket.socket(family, socket.SOCK_STREAM)
+    sock = socket.socket(
+        family,
+        socket.SOCK_STREAM,
+    )
 
     sock.settimeout(timeout)
 
@@ -193,15 +219,22 @@ def _check_tcp_port(ip, port, timeout=1.0):
     try:
 
         if ip.version == 6:
-            address = (str(ip), port, 0, 0)
+            address = (
+                str(ip),
+                port,
+                0,
+                0,
+            )
         else:
-            address = (str(ip), port)
+            address = (
+                str(ip),
+                port,
+            )
 
         result = sock.connect_ex(address)
 
         if result == 0:
             status = "open"
-
         else:
             status = "closed"
 
@@ -215,19 +248,21 @@ def _check_tcp_port(ip, port, timeout=1.0):
 
         elapsed_ms = round(
             (time.perf_counter() - started) * 1000,
-            2
+            2,
         )
 
         sock.close()
 
     return {
-        "port": port,
-        "status": status,
-        "service_hint": COMMON_PORTS.get(
-            port,
-            "Unknown / unclassified"
+        "port": int(port),
+        "status": str(status),
+        "service_hint": str(
+            COMMON_PORTS.get(
+                port,
+                "Unknown / unclassified",
+            )
         ),
-        "elapsed_ms": elapsed_ms,
+        "elapsed_ms": float(elapsed_ms),
     }
 
 
@@ -243,15 +278,29 @@ def analyze_network(
 ):
     """
     Perform bounded TCP connectivity checks against an explicitly
-    authorized private or loopback IP address.
+    authorized IPv4 or IPv6 address.
 
     Parameters
     ----------
     target : str
-        Private or loopback IPv4/IPv6 address.
+        IPv4 or IPv6 address.
+
+        Public addresses:
+            1.1.1.1
+            8.8.8.8
+
+        Private addresses:
+            192.168.1.10
+            10.0.0.5
+            172.16.0.10
+
+        Loopback:
+            127.0.0.1
+            ::1
 
     ports : str | list
-        Explicit TCP ports to inspect. Maximum 24.
+        Explicit TCP ports to inspect.
+        Maximum 24.
 
     authorized : bool
         Must be True before any network activity occurs.
@@ -262,22 +311,39 @@ def analyze_network(
     Returns
     -------
     dict
-        JSON-serializable network evidence structure used directly by
+        JSON-serializable network evidence structure used by
         ThreatNova's Streamlit interface and Evidence Vault.
     """
 
+    # ---------------------------------------------------------------
+    # Authorization check
+    # ---------------------------------------------------------------
+
     if not authorized:
         raise ValueError(
-            "Authorization confirmation is required before performing "
-            "network connectivity checks."
+            "Authorization confirmation is required before "
+            "performing network connectivity checks."
         )
+
+    # ---------------------------------------------------------------
+    # Target validation
+    # ---------------------------------------------------------------
 
     ip = _validate_target(target)
 
+    # ---------------------------------------------------------------
+    # Port validation
+    # ---------------------------------------------------------------
+
     selected_ports = _parse_ports(ports)
+
+    # ---------------------------------------------------------------
+    # Timeout validation
+    # ---------------------------------------------------------------
 
     try:
         timeout = float(timeout)
+
     except (TypeError, ValueError) as exc:
         raise ValueError(
             "Connection timeout must be a number."
@@ -291,6 +357,10 @@ def analyze_network(
     # Keep connection attempts bounded.
     timeout = min(timeout, 3.0)
 
+    # ---------------------------------------------------------------
+    # Perform checks
+    # ---------------------------------------------------------------
+
     results = []
 
     for port in selected_ports:
@@ -302,6 +372,10 @@ def analyze_network(
         )
 
         results.append(result)
+
+    # ---------------------------------------------------------------
+    # Calculate totals
+    # ---------------------------------------------------------------
 
     open_count = sum(
         1
@@ -321,21 +395,39 @@ def analyze_network(
         if result["status"] == "inconclusive"
     )
 
+    # ---------------------------------------------------------------
+    # Classify address for UI/evidence
+    # ---------------------------------------------------------------
+
+    if ip.is_loopback:
+        address_scope = "loopback"
+
+    elif ip.is_private:
+        address_scope = "private"
+
+    else:
+        address_scope = "public"
+
+    # ---------------------------------------------------------------
+    # Return evidence
+    # ---------------------------------------------------------------
+
     return {
         "target": str(ip),
-        "ip_version": ip.version,
-        "ports_checked": len(selected_ports),
-        "open_count": open_count,
-        "closed_count": closed_count,
-        "inconclusive_count": inconclusive_count,
+        "ip_version": int(ip.version),
+        "address_scope": str(address_scope),
+        "ports_checked": int(len(selected_ports)),
+        "open_count": int(open_count),
+        "closed_count": int(closed_count),
+        "inconclusive_count": int(inconclusive_count),
         "results": results,
         "note": (
             "Bounded TCP connectivity assessment of an explicitly "
-            "authorized private or loopback host. Successful connections "
-            "indicate TCP reachability only. Service names are port-based "
-            "hints and are not verified service identities. Closed or "
-            "inconclusive results do not establish that a host or service "
-            "is secure."
+            "authorized host. Successful connections indicate TCP "
+            "reachability only. Service names are port-based hints "
+            "and are not verified service identities. Closed or "
+            "inconclusive results do not establish that a host or "
+            "service is secure."
         ),
     }
 
@@ -346,10 +438,59 @@ def analyze_network(
 
 if __name__ == "__main__":
 
-    result = analyze_network(
-        "127.0.0.1",
-        "22,80,443,445,3389,8080",
-        authorized=True,
-    )
+    try:
 
-    print(result)
+        result = analyze_network(
+            target="1.1.1.1",
+            ports="22,80,443,445,3389,8080",
+            authorized=True,
+            timeout=1.0,
+        )
+
+        print("\nThreatNova Network Analysis")
+        print("---------------------------")
+
+        print(
+            f"Target: {result['target']}"
+        )
+
+        print(
+            f"IP version: IPv{result['ip_version']}"
+        )
+
+        print(
+            f"Address scope: {result['address_scope']}"
+        )
+
+        print(
+            f"Ports checked: {result['ports_checked']}"
+        )
+
+        print(
+            f"Open: {result['open_count']}"
+        )
+
+        print(
+            f"Closed: {result['closed_count']}"
+        )
+
+        print(
+            f"Inconclusive: {result['inconclusive_count']}"
+        )
+
+        print("\nResults:")
+
+        for item in result["results"]:
+
+            print(
+                f"TCP/{item['port']} "
+                f"{item['status']} "
+                f"({item['service_hint']}) "
+                f"{item['elapsed_ms']} ms"
+            )
+
+    except ValueError as exc:
+
+        print(
+            f"Error: {exc}"
+        )
