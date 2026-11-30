@@ -1,646 +1,437 @@
 
 """
-ThreatNova - URL Intelligence Engine
-Static URL analysis, lexical risk scoring and optional DNS inspection.
+ThreatNova | URL Intelligence Engine
 
-This module is imported by app_final.py:
-    from url_analysis import analyze_url
+Static URL analysis with optional DNS resolution.
+No page content is downloaded and no redirects are followed.
 """
 
+import ipaddress
 import re
 import socket
-import ipaddress
 from datetime import datetime, timezone
 from urllib.parse import urlsplit, unquote
 
+import tldextract
 
-# ---------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------
 
-URL_MAX_LENGTH = 4096
-DNS_TIMEOUT = 3
+# Avoid downloading the public suffix list at runtime.
+_EXTRACT = tldextract.TLDExtract(suffix_list_urls=())
 
-SUSPICIOUS_KEYWORDS = [
-    "login", "signin", "verify", "verification",
-    "password", "account", "secure", "update",
-    "confirm", "banking", "wallet", "payment",
-    "credential", "authenticate", "support",
-    "suspended", "unlock", "recovery"
-]
+
+SUSPICIOUS_WORDS = {
+    "login", "signin", "verify", "verification", "account",
+    "secure", "security", "update", "password", "wallet",
+    "banking", "confirm", "authenticate", "payment",
+    "support", "recover", "reset", "credential"
+}
+
+SUSPICIOUS_TLDS = {
+    "zip", "mov", "click", "top", "work", "country",
+    "gq", "tk", "ml", "cf", "ga"
+}
 
 SHORTENER_DOMAINS = {
     "bit.ly", "tinyurl.com", "t.co", "goo.gl",
     "ow.ly", "is.gd", "buff.ly", "cutt.ly",
-    "shorturl.at", "rb.gy", "tiny.cc"
+    "shorturl.at", "rb.gy"
 }
 
 SUSPICIOUS_EXTENSIONS = {
     ".exe", ".scr", ".bat", ".cmd", ".ps1",
-    ".vbs", ".js", ".jar", ".msi", ".hta"
-}
-
-COMMON_SUSPICIOUS_PORTS = {
-    8080, 8443, 8000, 8888, 3000
+    ".js", ".vbs", ".hta", ".msi", ".jar"
 }
 
 
-# ---------------------------------------------------------
-# Helper functions
-# ---------------------------------------------------------
-
-def _registered_domain(host):
-    """Extract the registered domain without requiring DNS."""
-
-    if not host:
-        return ""
-
-    try:
-        import tldextract
-
-        extractor = tldextract.TLDExtract(suffix_list_urls=())
-        result = extractor(host)
-
-        if result.domain and result.suffix:
-            return result.domain + "." + result.suffix
-
-        if result.domain:
-            return result.domain
-
-    except Exception:
-        pass
-
-    parts = host.split(".")
-
-    if len(parts) >= 2:
-        return ".".join(parts[-2:])
-
-    return host
-
-
-def _is_ip_address(host):
-    """Check whether the hostname is an IPv4 or IPv6 address."""
-
-    try:
-        ipaddress.ip_address(host)
-        return True
-    except ValueError:
-        return False
-
-
-def _get_ip_type(host):
-    """Return the IP address classification."""
-
-    try:
-        address = ipaddress.ip_address(host)
-
-        if address.is_loopback:
-            return "loopback"
-
-        if address.is_private:
-            return "private"
-
-        if address.is_global:
-            return "public"
-
-        return "special"
-
-    except ValueError:
-        return "not_ip"
-
-
-def _add_indicator(indicators, severity, message, evidence, points):
-    """Add a structured security indicator."""
-
-    indicators.append({
+def _indicator(severity, message, evidence, points):
+    return {
         "severity": severity,
         "message": message,
         "evidence": str(evidence),
         "points": points
-    })
+    }
 
 
-def _dns_lookup(host):
-    """Perform an optional bounded DNS lookup."""
+def _risk_level(score):
+    if score >= 55:
+        return "HIGH"
+    if score >= 28:
+        return "MEDIUM"
+    if score >= 10:
+        return "LOW"
+    return "MINIMAL"
 
-    old_timeout = socket.getdefaulttimeout()
-
-    try:
-        socket.setdefaulttimeout(DNS_TIMEOUT)
-
-        records = socket.getaddrinfo(
-            host,
-            None,
-            type=socket.SOCK_STREAM
-        )
-
-        addresses = sorted({
-            record[4][0]
-            for record in records
-        })
-
-        return {
-            "status": "resolved" if addresses else "no_records",
-            "addresses": addresses,
-            "count": len(addresses)
-        }
-
-    except socket.gaierror as exc:
-        return {
-            "status": "resolution_failed",
-            "addresses": [],
-            "count": 0,
-            "error": str(exc)
-        }
-
-    except OSError as exc:
-        return {
-            "status": "lookup_error",
-            "addresses": [],
-            "count": 0,
-            "error": str(exc)
-        }
-
-    finally:
-        socket.setdefaulttimeout(old_timeout)
-
-
-# ---------------------------------------------------------
-# Main URL analysis function
-# ---------------------------------------------------------
 
 def analyze_url(target, online=False):
     """
-    Analyze a URL using static lexical heuristics.
+    Analyze URL structure and lexical indicators.
 
-    Parameters:
-        target (str): URL supplied by the user.
-        online (bool): If True, perform an optional DNS lookup.
+    Args:
+        target: URL entered by the user.
+        online: If True, perform DNS resolution only.
 
     Returns:
-        dict: Structured URL intelligence report.
-
-    No webpage content is downloaded or executed.
+        Dictionary compatible with ThreatNova's display_url().
     """
 
-    if not isinstance(target, str):
-        raise ValueError("URL must be provided as text.")
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("Please enter a URL.")
 
     target = target.strip()
 
-    if not target:
-        raise ValueError("Please enter a URL.")
+    if len(target) > 4096:
+        raise ValueError("URL is too long. Maximum length is 4096 characters.")
 
-    if len(target) > URL_MAX_LENGTH:
-        raise ValueError(
-            f"URL exceeds the maximum allowed length of "
-            f"{URL_MAX_LENGTH} characters."
-        )
-
-    if any(ord(char) < 32 or ord(char) == 127 for char in target):
-        raise ValueError("URL contains invalid control characters.")
-
-    # Add a default scheme when the user omits one.
-    if "://" not in target:
+    # Add a scheme if the user enters a bare domain.
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", target):
         target = "https://" + target
 
     try:
         parsed = urlsplit(target)
-    except ValueError as exc:
-        raise ValueError(f"Invalid URL: {exc}")
+    except Exception as exc:
+        raise ValueError("Invalid URL format.") from exc
 
-    scheme = parsed.scheme.lower()
-
-    if scheme not in ("http", "https"):
+    if parsed.scheme.lower() not in ("http", "https"):
         raise ValueError("Only HTTP and HTTPS URLs are supported.")
 
     if not parsed.hostname:
-        raise ValueError("URL must contain a valid hostname.")
+        raise ValueError("The URL must contain a valid hostname.")
+
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URLs containing embedded username or password are not supported.")
 
     try:
         host = parsed.hostname.encode("idna").decode("ascii").lower()
-    except UnicodeError:
-        raise ValueError("Invalid internationalized hostname.")
+    except UnicodeError as exc:
+        raise ValueError("The hostname contains invalid international characters.") from exc
 
     if len(host) > 253:
         raise ValueError("Hostname is too long.")
 
-    if any(not label or len(label) > 63 for label in host.rstrip(".").split(".")):
-        raise ValueError("Invalid hostname structure.")
+    if not re.fullmatch(r"[a-z0-9.-]+", host):
+        raise ValueError("Hostname contains invalid characters.")
 
-    host = host.rstrip(".")
+    if ".." in host or host.startswith(".") or host.endswith("."):
+        raise ValueError("Hostname format is invalid.")
 
+    # Registered-domain and subdomain extraction.
     try:
-        port = parsed.port
+        ipaddress.ip_address(host)
+        is_ip = True
+        registered_domain = host
+        subdomain = ""
+        suffix = ""
     except ValueError:
-        raise ValueError("Invalid URL port.")
+        is_ip = False
+        extracted = _EXTRACT(host)
 
-    if port is None:
-        port = 443 if scheme == "https" else 80
+        registered_domain = extracted.top_domain_under_public_suffix
 
-    path = parsed.path or "/"
-    query = parsed.query
-    fragment = parsed.fragment
+        if not registered_domain:
+            registered_domain = host
 
-    registered_domain = _registered_domain(host)
+        suffix = extracted.suffix
+        subdomain = extracted.subdomain
 
-    is_ip = _is_ip_address(host)
-    ip_type = _get_ip_type(host) if is_ip else "not_ip"
+    path = unquote(parsed.path or "/")
+    query = parsed.query or ""
+    fragment = parsed.fragment or ""
+    full_url = parsed.geturl()
 
-    subdomain = ""
-
-    if not is_ip and host != registered_domain:
-        if host.endswith("." + registered_domain):
-            subdomain = host[:-len(registered_domain)-1]
-
-    # -----------------------------------------------------
-    # Lexical analysis
-    # -----------------------------------------------------
-
+    # Risk categories.
+    lexical_score = 0
+    domain_score = 0
+    navigation_score = 0
     indicators = []
+    lexical_metrics = {}
 
-    breakdown = {
-        "domain": 0,
-        "structure": 0,
-        "content": 0,
-        "transport": 0
+    def add_signal(category, points, message, evidence):
+        nonlocal lexical_score, domain_score, navigation_score
+
+        if category == "lexical":
+            lexical_score += points
+        elif category == "domain":
+            domain_score += points
+        else:
+            navigation_score += points
+
+        severity = (
+            "HIGH" if points >= 15
+            else "MEDIUM" if points >= 8
+            else "LOW"
+        )
+
+        indicators.append(
+            _indicator(severity, message, evidence, points)
+        )
+
+    # 1. URL length.
+    url_length = len(full_url)
+    lexical_metrics["url_length"] = url_length
+
+    if url_length > 200:
+        add_signal(
+            "lexical", 12,
+            "URL is unusually long.",
+            f"{url_length} characters"
+        )
+    elif url_length > 100:
+        add_signal(
+            "lexical", 6,
+            "URL length is above typical browsing patterns.",
+            f"{url_length} characters"
+        )
+
+    # 2. IP address used instead of a domain.
+    if is_ip:
+        add_signal(
+            "domain", 15,
+            "URL uses a direct IP address instead of a domain name.",
+            host
+        )
+
+    # 3. Suspicious keywords.
+    lowered_url = full_url.lower()
+    matched_words = sorted(
+        word for word in SUSPICIOUS_WORDS
+        if re.search(r"(?<![a-z])" + re.escape(word) + r"(?![a-z])", lowered_url)
+    )
+
+    lexical_metrics["suspicious_keyword_count"] = len(matched_words)
+    lexical_metrics["suspicious_keywords"] = ", ".join(matched_words) or "None"
+
+    if matched_words:
+        points = min(18, len(matched_words) * 5)
+        add_signal(
+            "lexical", points,
+            "URL contains words commonly associated with account or credential workflows.",
+            ", ".join(matched_words)
+        )
+
+    # 4. Hyphen-heavy hostname.
+    hyphen_count = host.count("-")
+    lexical_metrics["hostname_hyphen_count"] = hyphen_count
+
+    if hyphen_count >= 3:
+        add_signal(
+            "domain", 10,
+            "Hostname contains an unusually high number of hyphens.",
+            f"{hyphen_count} hyphens"
+        )
+    elif hyphen_count == 2:
+        add_signal(
+            "domain", 5,
+            "Hostname contains multiple hyphens.",
+            f"{hyphen_count} hyphens"
+        )
+
+    # 5. Excessive subdomain depth.
+    subdomain_depth = len(subdomain.split(".")) if subdomain else 0
+    lexical_metrics["subdomain_depth"] = subdomain_depth
+
+    if subdomain_depth >= 4:
+        add_signal(
+            "domain", 12,
+            "Hostname has an unusually deep subdomain structure.",
+            subdomain
+        )
+    elif subdomain_depth >= 2:
+        add_signal(
+            "domain", 6,
+            "Hostname contains multiple subdomain levels.",
+            subdomain
+        )
+
+    # 6. Suspicious top-level domains.
+    if suffix:
+        tld = suffix.split(".")[-1].lower()
+        lexical_metrics["top_level_domain"] = tld
+
+        if tld in SUSPICIOUS_TLDS:
+            add_signal(
+                "domain", 10,
+                "Domain uses a top-level domain frequently associated with abuse in some contexts.",
+                "." + tld
+            )
+    else:
+        lexical_metrics["top_level_domain"] = "Unknown"
+
+    # 7. URL shortener.
+    if registered_domain.lower() in SHORTENER_DOMAINS:
+        add_signal(
+            "navigation", 12,
+            "URL uses a known URL-shortening service.",
+            registered_domain
+        )
+
+    # 8. HTTP instead of HTTPS.
+    if parsed.scheme.lower() == "http":
+        add_signal(
+            "navigation", 10,
+            "URL uses unencrypted HTTP rather than HTTPS.",
+            "Scheme: HTTP"
+        )
+
+    # 9. At-symbol or encoded characters.
+    if "@" in target:
+        add_signal(
+            "navigation", 10,
+            "URL contains an at-symbol that can make URL interpretation confusing.",
+            "At-symbol detected"
+        )
+
+    encoded_count = len(re.findall(r"%[0-9a-fA-F]{2}", target))
+    lexical_metrics["encoded_character_count"] = encoded_count
+
+    if encoded_count >= 8:
+        add_signal(
+            "lexical", 8,
+            "URL contains extensive percent-encoded characters.",
+            f"{encoded_count} encoded sequences"
+        )
+
+    # 10. Multiple numeric sequences in hostname.
+    numeric_groups = re.findall(r"\d+", host)
+    lexical_metrics["numeric_group_count"] = len(numeric_groups)
+
+    if len(numeric_groups) >= 4 and not is_ip:
+        add_signal(
+            "domain", 7,
+            "Hostname contains multiple numeric sequences.",
+            ", ".join(numeric_groups)
+        )
+
+    # 11. Executable or script-like path extension.
+    path_lower = path.lower()
+
+    if any(path_lower.endswith(ext) for ext in SUSPICIOUS_EXTENSIONS):
+        add_signal(
+            "navigation", 12,
+            "URL path ends with an executable or script-related extension.",
+            path
+        )
+
+    # 12. Excessive query parameters.
+    query_count = len([x for x in query.split("&") if x]) if query else 0
+    lexical_metrics["query_parameter_count"] = query_count
+
+    if query_count >= 10:
+        add_signal(
+            "lexical", 8,
+            "URL contains an unusually large number of query parameters.",
+            f"{query_count} parameters"
+        )
+
+    # 13. Fragment presence.
+    lexical_metrics["has_fragment"] = bool(fragment)
+
+    # Keep category contributions within a bounded score.
+    raw_breakdown = {
+        "Lexical": lexical_score,
+        "Domain": domain_score,
+        "Navigation": navigation_score
     }
 
-    def add_risk(category, severity, message, evidence, points):
-        breakdown[category] += points
+    raw_total = sum(raw_breakdown.values())
+    risk_score = min(89, raw_total)
 
-        _add_indicator(
-            indicators,
-            severity,
-            message,
-            evidence,
-            points
-        )
+    # Scale category contributions to match the final score.
+    if raw_total:
+        risk_breakdown = {
+            key: round(value * risk_score / raw_total)
+            for key, value in raw_breakdown.items()
+        }
 
-    url_lower = target.lower()
-    host_lower = host.lower()
-
-    # -----------------------------------------------------
-    # 1. Transport security
-    # -----------------------------------------------------
-
-    if scheme == "http":
-        add_risk(
-            "transport",
-            "MEDIUM",
-            "Unencrypted HTTP connection",
-            "The URL uses HTTP instead of HTTPS.",
-            12
-        )
-
-    if port not in (80, 443):
-        if port in COMMON_SUSPICIOUS_PORTS:
-            add_risk(
-                "transport",
-                "MEDIUM",
-                "Non-standard web service port",
-                f"URL uses port {port}.",
-                8
-            )
-        else:
-            add_risk(
-                "transport",
-                "LOW",
-                "Non-default URL port",
-                f"URL uses port {port}.",
-                4
-            )
-
-    # -----------------------------------------------------
-    # 2. Domain analysis
-    # -----------------------------------------------------
-
-    if is_ip:
-        add_risk(
-            "domain",
-            "MEDIUM",
-            "URL uses a direct IP address",
-            f"Hostname is an IP address ({ip_type}).",
-            15
-        )
-
-    if len(host) > 50:
-        add_risk(
-            "domain",
-            "LOW",
-            "Unusually long hostname",
-            f"Hostname contains {len(host)} characters.",
-            5
-        )
-
-    if len(host.split(".")) >= 5:
-        add_risk(
-            "domain",
-            "MEDIUM",
-            "Excessive hostname subdomains",
-            f"Hostname: {host}",
-            10
-        )
-
-    if "xn--" in host_lower:
-        add_risk(
-            "domain",
-            "MEDIUM",
-            "Internationalized or punycode hostname",
-            host,
-            12
-        )
-
-    if re.search(r"\d{4,}", host):
-        add_risk(
-            "domain",
-            "LOW",
-            "Long numeric sequence in hostname",
-            host,
-            5
-        )
-
-    if host_lower in SHORTENER_DOMAINS:
-        add_risk(
-            "domain",
-            "MEDIUM",
-            "Known URL shortening service",
-            host,
-            10
-        )
-
-    # -----------------------------------------------------
-    # 3. URL structure
-    # -----------------------------------------------------
-
-    if "@" in parsed.netloc:
-        add_risk(
-            "structure",
-            "HIGH",
-            "URL contains user-information syntax",
-            parsed.netloc,
-            25
-        )
-
-    if "%" in target:
-        add_risk(
-            "structure",
-            "LOW",
-            "Percent-encoded URL characters",
-            "URL contains percent encoding.",
-            3
-        )
-
-    if len(target) > 150:
-        add_risk(
-            "structure",
-            "MEDIUM",
-            "Unusually long URL",
-            f"URL length: {len(target)} characters.",
-            8
-        )
-
-    if len(target) > 250:
-        add_risk(
-            "structure",
-            "MEDIUM",
-            "Very long URL structure",
-            f"URL length: {len(target)} characters.",
-            7
-        )
-
-    if target.count("//") > 1:
-        add_risk(
-            "structure",
-            "LOW",
-            "Multiple slash sequences",
-            f"Found {target.count('//')} double-slash sequences.",
-            5
-        )
-
-    if host_lower.count("-") >= 3:
-        add_risk(
-            "structure",
-            "LOW",
-            "Multiple hyphens in hostname",
-            host,
-            5
-        )
-
-    if len(parsed.query) > 150:
-        add_risk(
-            "structure",
-            "LOW",
-            "Unusually long query string",
-            f"Query length: {len(parsed.query)} characters.",
-            5
-        )
-
-    # -----------------------------------------------------
-    # 4. Suspicious content indicators
-    # -----------------------------------------------------
-
-    matched_keywords = [
-        keyword
-        for keyword in SUSPICIOUS_KEYWORDS
-        if keyword in url_lower
-    ]
-
-    if matched_keywords:
-        add_risk(
-            "content",
-            "MEDIUM",
-            "Security-sensitive keywords in URL",
-            ", ".join(matched_keywords),
-            min(15, len(matched_keywords) * 5)
-        )
-
-    decoded_path = unquote(path).lower()
-
-    for extension in SUSPICIOUS_EXTENSIONS:
-        if decoded_path.endswith(extension):
-            add_risk(
-                "content",
-                "HIGH",
-                "Potentially executable file extension",
-                extension,
-                15
-            )
-            break
-
-    if re.search(r"(?:password|token|session|api[_-]?key)=", query.lower()):
-        add_risk(
-            "content",
-            "MEDIUM",
-            "Sensitive-looking query parameter",
-            "URL query contains a potentially sensitive parameter name.",
-            8
-        )
-
-    # -----------------------------------------------------
-    # Risk score calculation
-    # -----------------------------------------------------
-
-    total_score = sum(breakdown.values())
-
-    risk_score = min(total_score, 89)
-
-    if risk_score >= 55:
-        risk_level = "HIGH"
-
-    elif risk_score >= 28:
-        risk_level = "MEDIUM"
-
-    elif risk_score >= 10:
-        risk_level = "LOW"
-
+        difference = risk_score - sum(risk_breakdown.values())
+        if difference:
+            largest = max(risk_breakdown, key=risk_breakdown.get)
+            risk_breakdown[largest] += difference
     else:
-        risk_level = "MINIMAL"
+        risk_breakdown = {
+            "Lexical": 0,
+            "Domain": 0,
+            "Navigation": 0
+        }
 
-    # -----------------------------------------------------
-    # Recommendations
-    # -----------------------------------------------------
-
-    recommendations = [
-        "Verify the registered domain independently before interacting with the website.",
-        "Do not enter passwords, payment information, or personal data into an unverified website.",
-        "Check the URL through a trusted threat-intelligence service if further reputation evidence is required."
-    ]
-
-    if is_ip:
-        recommendations.append(
-            "Confirm the IP address belongs to the intended service."
-        )
-
-    if scheme == "http":
-        recommendations.append(
-            "Prefer a verified HTTPS endpoint for sensitive communication."
-        )
-
-    if matched_keywords:
-        recommendations.append(
-            "Review the destination carefully because security-sensitive words alone do not establish malicious intent."
-        )
-
-    if host_lower in SHORTENER_DOMAINS:
-        recommendations.append(
-            "Verify the final destination of the shortened URL using a trusted method."
-        )
-
-    # -----------------------------------------------------
-    # Network evidence
-    # -----------------------------------------------------
-
+    # Optional DNS resolution.
     network = {
-        "lookup_requested": bool(online),
-        "status": "not_performed",
-        "addresses": [],
-        "count": 0
+        "dns_requested": bool(online),
+        "dns_status": "Not requested",
+        "resolved_addresses": [],
+        "hostname": host
     }
 
     if online:
-        if is_ip:
-            network = {
-                "lookup_requested": True,
-                "status": "not_required",
-                "addresses": [host],
-                "count": 1
-            }
-        else:
-            network = _dns_lookup(host)
-            network["lookup_requested"] = True
+        try:
+            results = socket.getaddrinfo(
+                host,
+                None,
+                type=socket.SOCK_STREAM
+            )
 
-    # -----------------------------------------------------
-    # URL structure metadata
-    # -----------------------------------------------------
+            addresses = sorted({
+                item[4][0] for item in results
+            })
+
+            network["resolved_addresses"] = addresses
+            network["dns_status"] = (
+                "Resolved" if addresses else "No addresses returned"
+            )
+
+        except socket.gaierror as exc:
+            network["dns_status"] = "Resolution failed"
+            network["dns_error"] = str(exc)
+
+        except OSError as exc:
+            network["dns_status"] = "DNS lookup error"
+            network["dns_error"] = str(exc)
 
     structure = {
-        "original_url": target,
-        "scheme": scheme,
+        "scheme": parsed.scheme.lower(),
         "host": host,
         "registered_domain": registered_domain,
         "subdomain": subdomain,
-        "port": port,
+        "suffix": suffix,
+        "port": parsed.port,
         "path": path,
         "query": query,
         "fragment": fragment,
-        "url_length": len(target),
+        "url_length": url_length,
         "is_ip_address": is_ip,
-        "ip_type": ip_type,
-        "has_query": bool(query),
-        "has_fragment": bool(fragment),
-        "has_credentials_syntax": "@" in parsed.netloc
+        "has_username": False,
+        "has_password": False
     }
 
-    # -----------------------------------------------------
-    # Lexical metrics
-    # -----------------------------------------------------
+    recommendations = [
+        "Verify the registered domain independently before entering credentials.",
+        "Do not download files or open unexpected links from untrusted sources.",
+        "Check the domain through trusted threat-intelligence services if further verification is required."
+    ]
 
-    lexical_metrics = {
-        "url_length": len(target),
-        "hostname_length": len(host),
-        "path_length": len(path),
-        "query_length": len(query),
-        "subdomain_count": len(subdomain.split(".")) if subdomain else 0,
-        "digit_count": sum(char.isdigit() for char in target),
-        "special_character_count": sum(
-            not char.isalnum() for char in target
-        ),
-        "hyphen_count": host.count("-"),
-        "matched_suspicious_keywords": len(matched_keywords),
-        "is_ip_address": is_ip,
-        "uses_https": scheme == "https"
-    }
+    if online:
+        recommendations.append(
+            "Review DNS resolution results as supporting evidence; DNS resolution alone does not establish trust."
+        )
 
-    # -----------------------------------------------------
-    # Final result
-    # -----------------------------------------------------
+    if not indicators:
+        recommendations.append(
+            "No configured lexical indicators were triggered. This does not prove that the URL is safe."
+        )
 
-    result = {
-        "analyzed_at": datetime.now(timezone.utc).isoformat(),
-        "target": target,
-
-        "risk_level": risk_level,
+    return {
+        "target": full_url,
+        "analysed_at": datetime.now(timezone.utc).isoformat(),
+        "risk_level": _risk_level(risk_score),
         "risk_score": risk_score,
-
-        "structure": structure,
-
-        "risk_breakdown": breakdown,
-
+        "risk_breakdown": risk_breakdown,
         "lexical_metrics": lexical_metrics,
-
-        "indicators": sorted(
-            indicators,
-            key=lambda item: item["points"],
-            reverse=True
-        ),
-
+        "indicators": indicators,
         "recommendations": recommendations,
-
+        "structure": structure,
         "network": network,
-
         "note": (
-            "Heuristic triage only. "
-            "No reputation verdict, webpage fetch, or redirect "
-            "verification is performed. DNS resolution, when enabled, "
-            "provides transient network evidence only. "
-            "A low score does not establish that a URL is safe."
+            "Static URL analysis only. This module does not fetch website content, "
+            "follow redirects, verify TLS certificates, or query threat reputation. "
+            "A low score is not proof that a URL is safe."
         )
     }
-
-    return result
-
-
-# ---------------------------------------------------------
-# Module self-test
-# ---------------------------------------------------------
-
-if __name__ == "__main__":
-
-    test_url = "https://example.com/account/verify"
-
-    report = analyze_url(test_url, online=False)
-
-    import json
-
-    print(json.dumps(report, indent=4))
